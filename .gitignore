@@ -1,0 +1,12 @@
+# Explicit release allowlist. New files stay local until reviewed.
+*
+!/.gitignore
+!/README.md
+!/requirements.txt
+!/edit.py
+!/inputs.py
+!/transfer.py
+!/test_transfer.py
+!/assets/
+!/assets/examples.jpg
+!/assets/components.jpg
