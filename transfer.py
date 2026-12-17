@@ -6,7 +6,20 @@ import torch
 from torch.nn import functional as F
 
 REGIONS = ("NN", "NE", "EN", "EE", "ALL")
-COMPONENTS = ("none", "q", "k", "v", "qk", "qv", "kv", "qkv")
+LOGIT_MODES = ("logit", "logit-v")
+BASELINES = ("none", "none-native")
+COMPONENTS = (*BASELINES, "q", "k", "v", "qk", "qv", "kv", "qkv", *LOGIT_MODES)
+
+
+def validate(components, logit_strength, value_strength):
+    if components not in COMPONENTS:
+        raise ValueError("Unknown transfer components")
+    if not 0 <= logit_strength <= 1 or not 0 <= value_strength <= 1:
+        raise ValueError("Transfer strengths must be in [0, 1].")
+    if logit_strength != 1 and components not in LOGIT_MODES:
+        raise ValueError("Logit strength requires logit or logit-v.")
+    if value_strength != 1 and (components in BASELINES or "v" not in components):
+        raise ValueError("Value strength requires a component containing V.")
 
 
 def region_indices(edit_mask, regions):
@@ -29,7 +42,7 @@ def region_indices(edit_mask, regions):
     return pairs
 
 
-def transfer(target, source, pairs, components):
+def transfer(target, source, pairs, components, logit_strength=1.0, value_strength=1.0):
     """Inputs are (Q,K,V) in [batch, heads, tokens, channels] layout.
 
     Keep the original attention mass for each selected key group, per row and
@@ -39,19 +52,37 @@ def transfer(target, source, pairs, components):
     scale = q.shape[-1] ** -0.5
     prob = ((q @ k.transpose(-1, -2)) * scale).softmax(-1)
     out = prob @ v
+    if components in BASELINES:
+        return out
+    use_logits = components in LOGIT_MODES
     for rows, cols in pairs:
         base = prob[..., rows[:, None], cols]
         old = v.index_select(2, cols)
-        values = source[2].index_select(2, cols).float() if "v" in components else old
-        if "q" in components or "k" in components:
-            queries = (
-                (source[0] if "q" in components else q).index_select(2, rows).float()
+        values = old
+        if "v" in components:
+            donor = source[2].index_select(2, cols).float()
+            values = (
+                donor if value_strength == 1 else torch.lerp(old, donor, value_strength)
             )
-            keys = (source[1] if "k" in components else k).index_select(2, cols).float()
-            logits = (queries @ keys.transpose(-1, -2)) * scale
+
+        def scores(query, key):
+            u = query.index_select(2, rows).float()
+            w = key.index_select(2, cols).float()
+            return (u @ w.transpose(-1, -2)) * scale
+
+        weights = base
+        if use_logits and logit_strength > 0:
+            # Mix scaled scores BEFORE the regional softmax, never probabilities.
+            logits = scores(source[0], source[1])
+            if logit_strength < 1:
+                logits = torch.lerp(scores(q, k), logits, logit_strength)
             weights = logits.softmax(-1) * base.sum(-1, keepdim=True)
-        else:
-            weights = base
+        elif "q" in components or "k" in components:
+            logits = scores(
+                source[0] if "q" in components else q,
+                source[1] if "k" in components else k,
+            )
+            weights = logits.softmax(-1) * base.sum(-1, keepdim=True)
         out[:, :, rows] += weights @ values - base @ old
     return out
 
@@ -76,10 +107,12 @@ def project(attn, image, text):
 class JointTransfer:
     """One source pass (batch 1) followed by one CFG edit pass (batch 2)."""
 
-    def __init__(self, original, pairs, components):
+    def __init__(self, original, pairs, components, logit_strength, value_strength):
         self.original = original
         self.pairs = pairs
         self.components = components
+        self.logit_strength = logit_strength
+        self.value_strength = value_strength
         self.source = None
 
     def __call__(
@@ -91,15 +124,20 @@ class JointTransfer:
             )
         batch, n_image, _ = hidden_states.shape
         qkv = project(attn, hidden_states, encoder_hidden_states)
-        if batch == 1 and self.source is None:
+        if batch == 1 and self.source is None and self.components != "none":
             self.source = tuple(x[:, :, :n_image] for x in qkv)
             return self.original(attn, hidden_states, encoder_hidden_states)
-        if batch != 2 or self.source is None:
+        if batch != 2 or (self.source is None and self.components != "none"):
             raise RuntimeError("Expected alternating source and CFG passes.")
 
         uncond = F.scaled_dot_product_attention(*(x[:1] for x in qkv))
         cond = transfer(
-            tuple(x[1:] for x in qkv), self.source, self.pairs, self.components
+            tuple(x[1:] for x in qkv),
+            self.source,
+            self.pairs,
+            self.components,
+            self.logit_strength,
+            self.value_strength,
         )
         self.source = None
         both = torch.cat([uncond, cond.to(uncond.dtype)]).transpose(1, 2).flatten(2)
@@ -111,16 +149,15 @@ class JointTransfer:
 
 
 @contextmanager
-def install(model, pairs, components):
-    """Leave secondary self-attention layers and the no-transfer baseline native."""
-    if components not in COMPONENTS:
-        raise ValueError("Unknown transfer components")
-    if components == "none":
+def install(model, pairs, components, logit_strength=1.0, value_strength=1.0):
+    """Use the same FP32 conditional attention for the baseline and edits."""
+    validate(components, logit_strength, value_strength)
+    if components == "none-native":
         yield
         return
     original = model.attn_processors
     processors = {
-        name: JointTransfer(proc, pairs, components)
+        name: JointTransfer(proc, pairs, components, logit_strength, value_strength)
         if name.endswith(".attn.processor")
         else proc
         for name, proc in original.items()

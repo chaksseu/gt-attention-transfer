@@ -43,6 +43,15 @@ V alone brings back much of the original color and texture. Compare the
 veins of the leaf and the size of the parrot between V and QKV. These are
 individual examples, not a benchmark ranking.
 
+### Logit transfer on NN
+
+![Cake with no transfer, 50% and 100% source logits, and full logit plus value transfer](assets/logits.jpg)
+
+The cup reappears with partial logit transfer. With full source logits the
+background is still pale. Adding source V restores the dark tabletop and
+the bark around the board in this example. The four outputs use the same
+seed, prompt and GT mask. [Run these conditions](#run-logit-transfer).
+
 ## Method
 
 ### 1. Two branches share one noise sample
@@ -108,7 +117,32 @@ Which non-edit patches receive that weight and which values they supply
 can change. With V alone the weights stay exactly the same. For multiple
 disjoint regions, sum the corrections using the original weights.
 
-### 4. Update the edit
+### 4. Mix logits before softmax
+
+For `logit` and `logit-v`, compute two scaled dot products on the selected
+region, one from the current edit and one from the source. The source
+fraction $\alpha$ controls the logits. The independent fraction $\beta$
+controls the values.
+
+$$
+L^b_{r,J}=\frac{q_r^b (K_J^b)^\top}{\sqrt{d}},\qquad b\in\{e,s\}.
+$$
+
+$$
+w_{r,J}=m_{r,J}\operatorname{softmax}\left((1-\alpha)L^e_{r,J}+\alpha L^s_{r,J}\right)
+$$
+
+$$
+V'_J=(1-\beta)V_J^e+\beta V_J^s.
+$$
+
+Use the output correction from step 3. With `logit`, $\beta=0$.
+With `logit-v`, both fractions default to 1. At full strength, `logit`
+matches `qk` and `logit-v` matches `qkv` on the same connections.
+At 50%, mixing the two logits differs from interpolating Q and K separately
+or averaging the two attention probabilities.
+
+### 5. Update the edit
 
 Let $v_u$ be the unconditional prediction and $v_c'$ the conditional
 prediction after transfer. With guidance scale $g$, take one Euler step.
@@ -174,11 +208,32 @@ python edit.py --pie-root data/PIE-Bench_v1 --sample-id 423000000002 \
 The second command uses the same target prompt and noise without source
 transfer. The default seed is 42. Use a fixed seed when comparing conditions.
 
+### Run logit transfer
+
+The generation command above supplies the first column. These three commands
+produce the remaining columns of the logit figure.
+
+```bash
+python edit.py --pie-root data/PIE-Bench_v1 --sample-id 423000000002 \
+  --components logit --logit-strength 0.5 --output outputs/cake-l50.png
+
+python edit.py --pie-root data/PIE-Bench_v1 --sample-id 423000000002 \
+  --components logit --output outputs/cake-l100.png
+
+python edit.py --pie-root data/PIE-Bench_v1 --sample-id 423000000002 \
+  --components logit-v --output outputs/cake-l100-v100.png
+```
+
+To mix both by half, use `--components logit-v --logit-strength 0.5 --value-strength 0.5`.
+Omitting `--value-strength` in that example gives 50% source logits and 100% source V.
+
 ## Controls
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--components` | `qkv` | `none`, `q`, `k`, `v`, `qk`, `qv`, `kv`, `qkv` |
+| `--components` | `qkv` | `none`, `none-native`, `q`, `k`, `v`, `qk`, `qv`, `kv`, `qkv`, `logit`, `logit-v` |
+| `--logit-strength` | 1 | Source fraction from 0 to 1 for `logit` or `logit-v` |
+| `--value-strength` | 1 | Source fraction from 0 to 1 in modes that transfer V |
 | `--regions` | `NN` | One or more distinct II regions, or `ALL` alone |
 | `--seed` | 42 | CPU noise generator seed |
 | `--steps` | 33 | Euler steps over the model's flow schedule |
@@ -192,13 +247,21 @@ The first letter identifies query rows. The second identifies key/value columns.
 | Edit (E) | EN | EE |
 
 For example, `--components kv --regions EN` lets editing queries read source
-keys and values on non-edit patches. Components are replaced at full strength
+keys and values on non-edit patches. By default, components are replaced at full strength
 inside the specified connections only.
 
 - `--regions NN NE EN EE` preserves the attention mass of each region separately.
 - `--regions ALL` preserves one total mass over all image keys per query.
   This allows redistribution between N and E.
-- `--components none` skips the source pass and uses native attention.
+- `--components none` skips the source pass and uses the same explicit FP32
+  conditional attention as the transfer modes, matching the 100-image study.
+- `--components none-native` reproduces the original release's `none` setting
+  with the default Diffusers attention processor. Numerical differences can
+  accumulate across steps even with identical initial noise.
+
+The runner decodes a single 512 × 512 image. The first two figures use archived
+256 × 256 previews. The logit figure uses downsampled outputs from this runner.
+Expect small pixel differences between runs and archived previews.
 
 ## Code and scope
 
